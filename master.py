@@ -12,7 +12,7 @@ load_dotenv()
 # Database Configuration from environment variables
 DB_HOST = os.getenv("DB_HOST", "localhost")
 DB_PORT = os.getenv("DB_PORT", "5432")
-DB_NAME = os.getenv("DB_NAME", "db1db2")
+DB_NAME = os.getenv("DB_NAME", "postgres")
 DB_USER = os.getenv("DB_USER", "postgres")
 DB_PASSWORD = os.getenv("DB_PASSWORD", "1234")
 SAVE_TO_DB_FLAG = os.getenv("SAVE_TO_DB", "true").lower() == "true"
@@ -74,7 +74,7 @@ with engine.connect() as conn:
     if SELECTED_CITIES:
         # Filtered load
         query = text("SELECT * FROM property_transaction_db2 WHERE city IN :cities")
-        INPUT_GRAND_EXCEL = pd.read_sql(query, con=conn, params={"cities": tuple(SELECTED_CITIES)})
+        INPUT_GRAND_EXCEL = pd.read_sql(query, con=conn, params={"cities": tuple(SELECTED_CITIES)}).head(2000)
     else:
         # Load all
         INPUT_GRAND_EXCEL = pd.read_sql_table('property_transaction_db2', con=conn)
@@ -87,7 +87,7 @@ with engine.connect() as conn:
 # --- MASTER SCRIPT ---
 import os
 # Since we're reading from DB, set prefix manually
-INPUT_PREFIX = "combined"   # Using 'combined' for multi-city data
+INPUT_PREFIX = "ADB2"   # Using 'combined' for multi-city data
 # ──────────────────────────────────────────────────────────────
 #  CONFIGURATION  ← change the input file name only here
 # ──────────────────────────────────────────────────────────────
@@ -145,7 +145,7 @@ import warnings
 warnings.filterwarnings('ignore')
 
 rera_grand = INPUT_GRAND_EXCEL.copy()
-rera_keywords = pd.read_excel(r"D:\Adb1_code\ADB-Creation-Code\Required_Excels\RERA_All_Keywords_BHK_Prop_Type.xlsx")
+rera_keywords = pd.read_excel(r"D:\Adb1_code\DB_ADB\ADB1\Required_Excels\RERA_All_Keywords_BHK_Prop_Type.xlsx")
 
 def rera(rera_grand, rera_keywords):
     # Update rera_location
@@ -2843,8 +2843,6 @@ print("Finished processing city adb2 logic.")
 # --- SAVE OUTPUTS TO DATABASE ---
 # =========================================
 def save_to_db(df, table_name, if_exists='append'):
-    """Save a DataFrame to PostgreSQL. Skips if empty or SAVE_TO_DB is false. 
-    Handles targeted replacement if specific cities are selected."""
     if not SAVE_TO_DB_FLAG:
         print(f"⏩ Skipped (SAVE_TO_DB is false): {table_name}")
         return
@@ -2852,35 +2850,59 @@ def save_to_db(df, table_name, if_exists='append'):
     if df is None or df.empty:
         print(f"⚠️  Skipped (empty): {table_name}")
         return
-    
-    # Create a copy to avoid modifying original dataframe
+
     df_to_save = df.copy()
-    
-    # Convert dicts and lists to JSON strings so PostgreSQL/psycopg2 can handle them
+
+    # Convert dicts and lists to JSON strings
     for col in df_to_save.columns:
         if df_to_save[col].apply(lambda x: isinstance(x, (dict, list))).any():
-            df_to_save[col] = df_to_save[col].apply(lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x)
+            df_to_save[col] = df_to_save[col].apply(
+                lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x
+            )
 
     with engine.connect() as conn:
-        # Targeted replacement logic
+        insp = inspect(engine)
+        all_tables = insp.get_table_names()
+        # Case-insensitive check to find actual table name in DB
+        actual_table_name = next((t for t in all_tables if t.lower() == table_name.lower()), None)
+
         if SELECTED_CITIES:
-            # Check if table exists
-            insp = inspect(engine)
-            if table_name in insp.get_table_names():
-                # Delete existing rows for selected cities
-                print(f"🗑️  Replacing data for {', '.join(SELECTED_CITIES)} in {table_name}...")
-                delete_query = text(f"DELETE FROM {table_name} WHERE city IN :cities")
-                conn.execute(delete_query, {"cities": tuple(SELECTED_CITIES)})
-            
-            # Append new data (now that old data for these cities is gone)
-            df_to_save.to_sql(table_name, con=conn, if_exists='append', index=False)
+            if actual_table_name:
+                # Table exists → delete rows for selected cities then append
+                print(f"🗑️  Replacing data for {', '.join(SELECTED_CITIES)} in {actual_table_name}...")
+                
+                # Check if 'city' column exists in the table before deleting
+                existing_cols = [col['name'] for col in insp.get_columns(actual_table_name)]
+                if 'city' in existing_cols:
+                    # Create placeholders for each city
+                    placeholders = ', '.join([f':city_{i}' for i in range(len(SELECTED_CITIES))])
+                    # Fix: Quote table name to handle case-sensitivity issues in PostgreSQL
+                    delete_query = text(f'DELETE FROM "{actual_table_name}" WHERE "city" IN ({placeholders})')
+                    
+                    # Create a dictionary of parameters
+                    params = {f'city_{i}': city for i, city in enumerate(SELECTED_CITIES)}
+                    
+                    conn.execute(delete_query, params)
+                    conn.commit()
+                else:
+                    print(f"  ⚠️  No 'city' column in {actual_table_name} — skipping delete, appending instead")
+
+                df_to_save.to_sql(actual_table_name, con=conn, if_exists='append', index=False)
+            else:
+                # Table does NOT exist yet → just create it
+                print(f"🆕 Table '{table_name}' not found — creating it...")
+                df_to_save.to_sql(table_name, con=conn, if_exists='replace', index=False)
+                conn.commit()
+
         else:
-            # If ALL cities or no filtering, use replace
+            # ALL cities → replace entire table
             print(f"🔄 Replacing entire table {table_name}...")
             df_to_save.to_sql(table_name, con=conn, if_exists='replace', index=False)
-            
-        conn.commit()
+            conn.commit()
+
     print(f"✅ Saved: {table_name} ({len(df_to_save)} rows)")
+
+
 def align_columns(dfs):
     """Add missing columns (filled with 0) preserving first-seen column order."""
     seen = []
@@ -2907,7 +2929,7 @@ if not yoy_df.empty:
     cols = [c for c in city_yoy_save.columns if c != 'period']
     cols.insert(1, 'period')
     city_yoy_save = city_yoy_save[cols]
-    city_yoy_save['report_type'] = 'yoy'
+    city_yoy_save['report_type'] = 'YoY'
     city_parts.append(city_yoy_save)
 if not qoq_df.empty:
     city_qoq_save = qoq_df.copy()
@@ -2916,7 +2938,7 @@ if not qoq_df.empty:
     cols = [c for c in city_qoq_save.columns if c != 'period']
     cols.insert(1, 'period')
     city_qoq_save = city_qoq_save[cols]
-    city_qoq_save['report_type'] = 'qoq'
+    city_qoq_save['report_type'] = 'QoQ'
     city_parts.append(city_qoq_save)
 align_columns(city_parts)
 print("Columns in city_parts[0]:", city_parts[0].columns.tolist())
@@ -2974,7 +2996,7 @@ print("city_map columns:", city_map.columns.tolist())
 city_combined = safe_merge_ids(city_combined, city_map, ['city_id'])
 front = [c for c in ['city', 'city_id', 'period', 'report_type'] if c in city_combined.columns]
 city_combined = city_combined[front + [c for c in city_combined.columns if c not in front]]
-save_to_db(city_combined, 'city_overview_combined')
+save_to_db(city_combined, 'ADB2_City_overview')
 
 # 2. LOCATION OVERVIEW TABLE
 loc_overall = final_df3.copy()
@@ -2986,14 +3008,14 @@ loc_yoy.drop(columns=['Year'], inplace=True)
 cols = [c for c in loc_yoy.columns if c != 'period']
 cols.insert(1, 'period')
 loc_yoy = loc_yoy[cols]
-loc_yoy['report_type'] = 'yoy'
+loc_yoy['report_type'] = 'YoY'
 loc_qoq = final_df4.copy()
 loc_qoq['period'] = loc_qoq['Quarter'].astype(str)
 loc_qoq.drop(columns=['Quarter'], inplace=True)
 cols = [c for c in loc_qoq.columns if c != 'period']
 cols.insert(1, 'period')
 loc_qoq = loc_qoq[cols]
-loc_qoq['report_type'] = 'qoq'
+loc_qoq['report_type'] = 'QoQ'
 loc_parts = [loc_overall, loc_yoy, loc_qoq]
 align_columns(loc_parts)
 print("Columns in loc_parts[0]:", loc_parts[0].columns.tolist())
@@ -3003,7 +3025,7 @@ print("Columns in loc_combined:", loc_combined.columns.tolist())
 # IDs are already in loc_combined from the functions, but ensure city_id is there for overall if needed
 front = [c for c in ['rera_location', 'city', 'city_id', 'loc_id', 'period', 'report_type'] if c in loc_combined.columns]
 loc_combined = loc_combined[front + [c for c in loc_combined.columns if c not in front]]
-save_to_db(loc_combined, 'location_overview_combined')
+save_to_db(loc_combined, 'ADB2_Location_overview')
 
 # 3. PROJECT TABLES
 # IDs are now preserved from property_transaction_db2, so no need for map merges
@@ -3011,11 +3033,79 @@ print("Columns in final_output:", final_output.columns.tolist())
 print("Columns in rera_grand:", rera_grand.columns.tolist())
 front = [c for c in ['rera_project', 'proj_id', 'rera_location', 'loc_id', 'city', 'city_id'] if c in final_output.columns]
 final_output = final_output[front + [c for c in final_output.columns if c not in front]]
-save_to_db(final_output, 'project_wise_summary')
+save_to_db(final_output, 'ADB2_Project_wise_summary')
 
 front = [c for c in ['rera_project', 'proj_id', 'rera_location', 'loc_id', 'city', 'city_id'] if c in rera_grand.columns]
 rera_grand = rera_grand[front + [c for c in rera_grand.columns if c not in front]]
-save_to_db(rera_grand, 'total_project_cum_rera_entry')
+
+# ── Special handling for total_project_cum_rera_entry ──
+# This table needs to be rebuilt with the full schema each time
+target_table = 'ADB2_total_project_cum_rera_entry'
+if SELECTED_CITIES:
+    with engine.connect() as conn:
+        insp = inspect(engine)
+        all_tables = insp.get_table_names()
+        actual_table_name = next((t for t in all_tables if t.lower() == target_table.lower()), None)
+        
+        if actual_table_name:
+            # Check if schema matches — if 'id' column is missing, recreate the table
+            existing_cols = [col['name'] for col in insp.get_columns(actual_table_name)]
+            if 'id' not in existing_cols:
+                print(f"⚠️  Schema mismatch in {actual_table_name} — recreating table...")
+                # Read existing data for OTHER cities
+                # Fix: Quote table name to handle case-sensitivity issues
+                other_cities_data = pd.read_sql(
+                    text(f'SELECT * FROM "{actual_table_name}" WHERE "city" NOT IN :cities'),
+                    con=conn,
+                    params={"cities": tuple(SELECTED_CITIES)}
+                )
+                conn.commit()
+                
+                # Combine other cities data with new data
+                rera_grand_to_save = rera_grand.copy()
+                for col in rera_grand_to_save.columns:
+                    if rera_grand_to_save[col].apply(lambda x: isinstance(x, (dict, list))).any():
+                        rera_grand_to_save[col] = rera_grand_to_save[col].apply(
+                            lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x
+                        )
+                
+                if not other_cities_data.empty:
+                    # Align columns between old and new data
+                    all_cols = list(dict.fromkeys(list(rera_grand_to_save.columns) + list(other_cities_data.columns)))
+                    for col in all_cols:
+                        if col not in rera_grand_to_save.columns:
+                            rera_grand_to_save[col] = None
+                        if col not in other_cities_data.columns:
+                            other_cities_data[col] = None
+                    combined = pd.concat([other_cities_data[all_cols], rera_grand_to_save[all_cols]], ignore_index=True)
+                else:
+                    combined = rera_grand_to_save
+                
+                combined.to_sql(target_table, con=conn, if_exists='replace', index=False)
+                conn.commit()
+                print(f"✅ Saved: {target_table} ({len(combined)} rows) [schema recreated]")
+            else:
+                # Schema is fine, do normal targeted replace
+                print(f"🗑️  Replacing data for {', '.join(SELECTED_CITIES)} in {actual_table_name}...")
+                conn.execute(
+                    text(f'DELETE FROM "{actual_table_name}" WHERE "city" IN :cities'),
+                    {"cities": tuple(SELECTED_CITIES)}
+                )
+                rera_grand_to_save = rera_grand.copy()
+                for col in rera_grand_to_save.columns:
+                    if rera_grand_to_save[col].apply(lambda x: isinstance(x, (dict, list))).any():
+                        rera_grand_to_save[col] = rera_grand_to_save[col].apply(
+                            lambda x: json.dumps(x) if isinstance(x, (dict, list)) else x
+                        )
+                rera_grand_to_save.to_sql(actual_table_name, con=conn, if_exists='append', index=False)
+                conn.commit()
+                print(f"✅ Saved: {target_table} ({len(rera_grand_to_save)} rows)")
+        else:
+            # Table doesn't exist yet, just create it
+            save_to_db(rera_grand, target_table, if_exists='append')
+else:
+    # ALL cities — just replace everything
+    save_to_db(rera_grand, target_table)
 
 
 
